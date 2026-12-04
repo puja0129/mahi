@@ -68,6 +68,7 @@ export default function Navigation() {
   const navRef = useRef(null)
   const observerRef = useRef(null)
   const navScrollCleanupRef = useRef(null)
+  const programmaticTargetRef = useRef(null)
 
   const { scrollYProgress } = useScroll()
   const scaleX = useSpring(scrollYProgress, { stiffness: 200, damping: 30, restDelta: 0.001 })
@@ -84,6 +85,12 @@ export default function Navigation() {
     const observed = new Set()
     observerRef.current = new IntersectionObserver(
       entries => {
+        const lock = programmaticTargetRef.current
+        if (lock && Date.now() < lock.until) {
+          const matched = entries.find(e => e.isIntersecting && e.target.id === lock.id)
+          if (matched) setActiveSection(lock.id)
+          return
+        }
         entries.forEach(e => {
           if (e.isIntersecting) setActiveSection(e.target.id)
         })
@@ -129,75 +136,121 @@ export default function Navigation() {
     navScrollCleanupRef.current = null
 
     const targetId = href.slice(1)
-    if (targetId) setActiveSection(targetId)
+    if (targetId) {
+      setActiveSection(targetId)
+      programmaticTargetRef.current = { id: targetId, until: Date.now() + 4500 }
+    }
+
+    let cancelled = false
+    let pollTimer = null
+    let checkInterval = null
+    let maxTimer = null
+
+    const cleanup = () => {
+      cancelled = true
+      if (pollTimer) clearTimeout(pollTimer)
+      if (checkInterval) clearInterval(checkInterval)
+      if (maxTimer) clearTimeout(maxTimer)
+      window.removeEventListener('wheel', onUserInterrupt)
+      window.removeEventListener('touchstart', onUserInterrupt)
+    }
+    const onUserInterrupt = () => {
+      programmaticTargetRef.current = null
+      cleanup()
+    }
+    navScrollCleanupRef.current = cleanup
+
+    window.addEventListener('wheel', onUserInterrupt, { passive: true, once: true })
+    window.addEventListener('touchstart', onUserInterrupt, { passive: true, once: true })
 
     if (href === '#home') {
       window.scrollTo({ top: 0, behavior: 'smooth' })
+      checkInterval = setInterval(() => {
+        if (cancelled) return
+        if (window.scrollY <= 12) {
+          programmaticTargetRef.current = null
+          cleanup()
+        }
+      }, 200)
+      maxTimer = setTimeout(() => {
+        if (!cancelled && window.scrollY > 12) window.scrollTo({ top: 0, behavior: 'smooth' })
+        cleanup()
+      }, 2400)
       return
     }
 
-      let cancelled = false
-      let pollTimer = null
-      let stopTimer = null
-      let resizeObs = null
-      let lastScrollH = 0
+    const getNavOffset = () => (navRef.current?.querySelector('.nav__bar')?.getBoundingClientRect().height || 76) + 8
 
-      const cleanup = () => {
-        cancelled = true
-        if (pollTimer) clearTimeout(pollTimer)
-        if (stopTimer) clearTimeout(stopTimer)
-        resizeObs?.disconnect()
-        window.removeEventListener('wheel', cleanup)
-        window.removeEventListener('touchstart', cleanup)
-      }
-      navScrollCleanupRef.current = cleanup
+    const getTargetY = (el) => Math.max(0, el.getBoundingClientRect().top + window.scrollY - getNavOffset())
 
-      window.addEventListener('wheel', cleanup, { passive: true, once: true })
-      window.addEventListener('touchstart', cleanup, { passive: true, once: true })
+    const alignToElement = (el) => {
+      window.scrollTo({ top: getTargetY(el), behavior: 'smooth' })
+    }
 
-      const alignToElement = (el, smooth = true) => {
-        const navHeight = navRef.current?.querySelector('.nav__bar')?.getBoundingClientRect().height || 76
-        const top = Math.max(0, el.getBoundingClientRect().top + window.scrollY - navHeight - 8)
-        window.scrollTo({ top, behavior: smooth ? 'smooth' : 'auto' })
-      }
+    const monitorArrival = () => {
+      let lastY = window.scrollY
+      let lastH = document.documentElement.scrollHeight
+      let staleTicks = 0
 
-      const startTrackingShifts = (el) => {
-        const mainEl = document.querySelector('main')
-        if (!mainEl || typeof ResizeObserver === 'undefined') return
-        lastScrollH = document.documentElement.scrollHeight
-        resizeObs = new ResizeObserver(() => {
-          if (cancelled) return
-          const nextH = document.documentElement.scrollHeight
-          if (Math.abs(nextH - lastScrollH) > 24) {
-            lastScrollH = nextH
-            const fresh = document.querySelector(href)
-            if (fresh) alignToElement(fresh, true)
-          }
-        })
-        resizeObs.observe(mainEl)
-        stopTimer = setTimeout(cleanup, 1800)
-      }
-
-      const tryFindTarget = (attemptsLeft) => {
+      checkInterval = setInterval(() => {
         if (cancelled) return
-        const el = document.querySelector(href)
-        if (el) {
-          requestAnimationFrame(() => {
-            if (cancelled) return
-            alignToElement(el, true)
-            startTrackingShifts(el)
-          })
+        const fresh = document.querySelector(href)
+        if (!fresh) return
+
+        const curY = window.scrollY
+        const curH = document.documentElement.scrollHeight
+        const diffFromDesired = Math.abs(fresh.getBoundingClientRect().top - getNavOffset())
+
+        if (diffFromDesired <= 24) {
+          programmaticTargetRef.current = null
+          cleanup()
           return
         }
-        if (attemptsLeft > 0) {
-          pollTimer = setTimeout(() => tryFindTarget(attemptsLeft - 1), 60)
-        } else {
-          cleanup()
-        }
-      }
 
-      tryFindTarget(45)
+        const heightChanged = Math.abs(curH - lastH) > 40
+        const stoppedMoving = Math.abs(curY - lastY) < 4
+        staleTicks = stoppedMoving ? staleTicks + 1 : 0
+
+        if (heightChanged || staleTicks >= 2) {
+          staleTicks = 0
+          alignToElement(fresh)
+        }
+
+        lastY = curY
+        lastH = curH
+      }, 220)
+
+      maxTimer = setTimeout(() => {
+        if (!cancelled) {
+          const fresh = document.querySelector(href)
+          if (fresh && Math.abs(fresh.getBoundingClientRect().top - getNavOffset()) > 32) {
+            alignToElement(fresh)
+          }
+        }
+        cleanup()
+      }, 4200)
     }
+
+    const tryFindTarget = (attemptsLeft) => {
+      if (cancelled) return
+      const el = document.querySelector(href)
+      if (el) {
+        requestAnimationFrame(() => {
+          if (cancelled) return
+          alignToElement(el)
+          monitorArrival()
+        })
+        return
+      }
+      if (attemptsLeft > 0) {
+        pollTimer = setTimeout(() => tryFindTarget(attemptsLeft - 1), 60)
+      } else {
+        cleanup()
+      }
+    }
+
+    tryFindTarget(45)
+  }
 
     return (
         <nav ref={navRef} className={`nav ${scrolled ? 'nav--scrolled' : ''} ${mobileOpen ? 'nav--open' : ''}`} aria-label="Main menu">
